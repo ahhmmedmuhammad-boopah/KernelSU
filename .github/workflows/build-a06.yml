@@ -1,0 +1,77 @@
+name: Build KernelSU + ksud (A065F)
+
+on:
+  workflow_dispatch:
+
+env:
+  UNAME_R: 6.6.118-android15-8-abA065FXXUECZI1-4k
+  KMI_BRANCH: android15-6.6
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential flex git libelf-dev libssl-dev lld clang llvm python3 curl unzip
+
+      - name: Install Rust target for Android
+        run: |
+          rustup target add aarch64-linux-android
+
+      - name: Install Android NDK
+        run: |
+          curl -fsSL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q ndk.zip -d "$HOME"
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Fetch GKI source (${{ env.KMI_BRANCH }})
+        run: |
+          git clone --depth=1 -b "${{ env.KMI_BRANCH }}" https://android.googlesource.com/kernel/common kernel
+
+      - name: Checkout KernelSU fork
+        uses: actions/checkout@v4
+        with:
+          path: ksu
+
+      - name: Link KernelSU driver
+        run: |
+          ln -s "$PWD/ksu/kernel" kernel/drivers/kernelsu
+
+      - name: Prepare kernel config and exact vermagic
+        working-directory: kernel
+        run: |
+          make ARCH=arm64 LLVM=1 gki_defconfig
+          scripts/config --disable CONFIG_MODVERSIONS
+          scripts/config --disable CONFIG_CFI_CLANG
+          scripts/config --disable CONFIG_SHADOW_CALL_STACK
+          make ARCH=arm64 LLVM=1 olddefconfig
+          make ARCH=arm64 LLVM=1 modules_prepare
+          echo "${{ env.UNAME_R }}" > include/config/kernel.release
+          printf '#define UTS_RELEASE "%s"\n' "${{ env.UNAME_R }}" > include/generated/utsrelease.h
+
+      - name: Build and strip kernelsu.ko
+        working-directory: kernel
+        run: |
+          make ARCH=arm64 LLVM=1 M=drivers/kernelsu modules
+          llvm-strip --strip-debug drivers/kernelsu/kernelsu.ko
+          cp drivers/kernelsu/kernelsu.ko "$GITHUB_WORKSPACE/kernelsu.ko"
+
+      - name: Bundle .ko and build ksud
+        working-directory: ksu/userspace/ksud
+        run: |
+          mkdir -p bin/aarch64
+          cp "$GITHUB_WORKSPACE/kernelsu.ko" bin/aarch64/kernelsu.ko
+          export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo build --release --target aarch64-linux-android
+          cp target/aarch64-linux-android/release/ksud "$GITHUB_WORKSPACE/ksud"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: a065f-ksu-pair
+          path: |
+            kernelsu.ko
+            ksud
